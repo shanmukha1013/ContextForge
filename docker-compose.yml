@@ -1,0 +1,218 @@
+name: contextforge
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CONTEXTFORGE_ENVIRONMENT: docker
+      CONTEXTFORGE_APPLICATION__ENVIRONMENT: docker
+      CONTEXTFORGE_APPLICATION__DEBUG: "true"
+      CONTEXTFORGE_DATABASE__HOST: postgres
+      CONTEXTFORGE_DATABASE__PORT: "5432"
+      CONTEXTFORGE_DATABASE__NAME: ${POSTGRES_DB:-contextforge}
+      CONTEXTFORGE_DATABASE__USERNAME: ${POSTGRES_USER:-contextforge}
+      CONTEXTFORGE_DATABASE__PASSWORD: ${POSTGRES_PASSWORD:-contextforge}
+      CONTEXTFORGE_REDIS__URL: redis://redis:6379/0
+      CONTEXTFORGE_QDRANT__URL: http://qdrant:6333
+      CONTEXTFORGE_STORAGE__PROVIDER: ${STORAGE_PROVIDER:-minio}
+      CONTEXTFORGE_STORAGE__ENDPOINT: minio:9000
+      CONTEXTFORGE_STORAGE__ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      CONTEXTFORGE_STORAGE__SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      CONTEXTFORGE_STORAGE__SECURE: "false"
+    command:
+      - uvicorn
+      - app.main:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --reload
+      - --timeout-graceful-shutdown
+      - "30"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    networks:
+      - contextforge_internal
+    restart: unless-stopped
+    volumes:
+      - ./backend/app:/app/app:ro
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8000/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 30s
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-contextforge}
+      POSTGRES_USER: ${POSTGRES_USER:-contextforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-contextforge}
+      POSTGRES_INITDB_ARGS: ${POSTGRES_INITDB_ARGS:---encoding=UTF8 --locale=C.UTF-8}
+      TZ: ${TZ:-UTC}
+      PGTZ: UTC
+    command: ["postgres", "-c", "timezone=UTC", "-c", "log_timezone=UTC"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - contextforge_internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    stop_grace_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory-policy
+      - allkeys-lru
+    volumes:
+      - redis_data:/data
+    networks:
+      - contextforge_internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    stop_grace_period: 20s
+
+  qdrant:
+    image: qdrant/qdrant:v1.10.1
+    environment:
+      QDRANT__SERVICE__HTTP_PORT: 6333
+      QDRANT__SERVICE__GRPC_PORT: 6334
+      QDRANT__STORAGE__STORAGE_PATH: /qdrant/storage
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    networks:
+      - contextforge_internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 5 bash -c '</dev/tcp/localhost/6333'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    stop_grace_period: 30s
+
+  frontend:
+    image: node:22-alpine
+    profiles: ["future"]
+    command: ["sh", "-c", "echo frontend service placeholder && sleep infinity"]
+    networks:
+      - contextforge_internal
+    restart: "no"
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    profiles: ["observability"]
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    networks:
+      - contextforge_internal
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    profiles: ["observability"]
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - contextforge_internal
+    restart: unless-stopped
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.15.1
+    profiles: ["future"]
+    command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000"]
+    ports:
+      - "5000:5000"
+    networks:
+      - contextforge_internal
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:RELEASE.2024-07-16T23-46-41Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - contextforge_internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  minio-setup:
+    image: minio/mc:RELEASE.2024-07-17T09-54-38Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - contextforge_internal
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc config host add myminio http://minio:9000 $${MINIO_ROOT_USER:-minioadmin} $${MINIO_ROOT_PASSWORD:-minioadmin};
+      /usr/bin/mc mb -p myminio/documents;
+      /usr/bin/mc mb -p myminio/exports;
+      /usr/bin/mc mb -p myminio/avatars;
+      /usr/bin/mc mb -p myminio/attachments;
+      /usr/bin/mc mb -p myminio/temp;
+      /usr/bin/mc mb -p myminio/backups;
+      /usr/bin/mc mb -p myminio/logs;
+      /usr/bin/mc anonymous set public myminio/avatars;
+      exit 0;
+      "
+
+networks:
+  contextforge_internal:
+    driver: bridge
+    internal: false
+
+volumes:
+  postgres_data:
+  redis_data:
+  qdrant_data:
+  grafana_data:
+  minio_data:
